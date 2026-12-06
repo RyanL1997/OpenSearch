@@ -48,13 +48,14 @@ public final class WorkloadGroupActionNotifier {
      * @param workloadGroupId the workload group the search was assigned to
      * @param resiliencyMode  the group's mode at the time, one of {@code SOFT}, {@code ENFORCED} or {@code MONITOR}
      * @param resourceType    the resource that was breaching, or null when the action was not attributed to one
-     * @param threshold       the group's effective limit for that resource, or 0 when not applicable
+     * @param resourceLimit   the operator-configured limit for that resource, or 0 when not applicable
+     * @param threshold       the group's effective (node-level normalised) limit for that resource, or 0 when not applicable
      * @param observedUsage   the usage observed against that limit, or 0 when not applicable
      * @param taskId          the task that was cancelled, or -1 for a rejection, where no task exists yet
      */
     @ExperimentalApi
-    public record Action(Kind kind, String workloadGroupId, String resiliencyMode, String resourceType, double threshold,
-        double observedUsage, long taskId) {
+    public record Action(Kind kind, String workloadGroupId, String resiliencyMode, String resourceType, double resourceLimit,
+        double threshold, double observedUsage, long taskId) {
     }
 
     public void addListener(Consumer<Action> listener) {
@@ -68,21 +69,40 @@ public final class WorkloadGroupActionNotifier {
     /**
      * Notifies listeners that a search was refused admission to a workload group.
      */
-    public void notifyRejected(String workloadGroupId, String resiliencyMode, String resourceType, double threshold, double observedUsage) {
+    public void notifyRejected(
+        String workloadGroupId,
+        String resiliencyMode,
+        String resourceType,
+        double resourceLimit,
+        double threshold,
+        double observedUsage
+    ) {
         if (listeners.isEmpty()) {
             return;
         }
-        notify(new Action(Kind.REJECTED, workloadGroupId, resiliencyMode, resourceType, threshold, observedUsage, -1L));
+        notify(new Action(Kind.REJECTED, workloadGroupId, resiliencyMode, resourceType, resourceLimit, threshold, observedUsage, -1L));
     }
 
     /**
      * Notifies listeners that a running search was cancelled by workload management.
+     *
+     * The resource fields describe the resource the cancelled task was selected for. A group can breach several
+     * resources at once, but each task is selected (and counted) for one resource only, so a single cancellation
+     * reports that one resource, not the whole set.
      */
-    public void notifyCancelled(String workloadGroupId, long taskId) {
+    public void notifyCancelled(
+        String workloadGroupId,
+        String resiliencyMode,
+        String resourceType,
+        double resourceLimit,
+        double threshold,
+        double observedUsage,
+        long taskId
+    ) {
         if (listeners.isEmpty()) {
             return;
         }
-        notify(new Action(Kind.CANCELLED, workloadGroupId, null, null, 0d, 0d, taskId));
+        notify(new Action(Kind.CANCELLED, workloadGroupId, resiliencyMode, resourceType, resourceLimit, threshold, observedUsage, taskId));
     }
 
     private void notify(Action action) {

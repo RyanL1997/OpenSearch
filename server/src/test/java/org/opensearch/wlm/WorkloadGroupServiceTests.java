@@ -559,6 +559,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals("workloadGroupId1", action.workloadGroupId());
         assertEquals(MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED.toString(), action.resiliencyMode());
         assertEquals(ResourceType.CPU.toString(), action.resourceType());
+        assertEquals(0.10, action.resourceLimit(), 0.0);
         assertEquals(0.18, action.observedUsage(), 0.0);
         assertEquals(-1L, action.taskId());
     }
@@ -649,14 +650,17 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
         WorkloadGroupActionNotifier notifier = new WorkloadGroupActionNotifier();
         notifier.addListener(listener);
-        notifier.notifyCancelled("workloadGroupId1", 42L);
+        notifier.notifyCancelled("workloadGroupId1", "ENFORCED", "CPU", 0.10, 0.08, 0.18, 42L);
         assertEquals(1, observed.size());
         assertEquals(WorkloadGroupActionNotifier.Kind.CANCELLED, observed.get(0).kind());
         assertEquals(42L, observed.get(0).taskId());
-        assertNull(observed.get(0).resourceType());
+        assertEquals("CPU", observed.get(0).resourceType());
+        assertEquals(0.10, observed.get(0).resourceLimit(), 0.0);
+        assertEquals(0.08, observed.get(0).threshold(), 0.0);
+        assertEquals(0.18, observed.get(0).observedUsage(), 0.0);
 
         notifier.removeListener(listener);
-        notifier.notifyCancelled("workloadGroupId1", 43L);
+        notifier.notifyCancelled("workloadGroupId1", "ENFORCED", "CPU", 0.10, 0.08, 0.18, 43L);
         assertEquals(1, observed.size());
     }
 

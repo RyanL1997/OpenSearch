@@ -338,18 +338,18 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             // Captured for the action notifier. The loop breaks on the first breaching resource,
             // so these hold that resource and the limit it breached.
             final ResourceType[] breachedResource = new ResourceType[1];
+            final double[] breachedLimit = new double[1];
             final double[] breachedThreshold = new double[1];
             final double[] breachedUsage = new double[1];
             for (ResourceType resourceType : TRACKED_RESOURCES) {
                 if (workloadGroup.getResourceLimits().containsKey(resourceType)) {
-                    final double threshold = getNormalisedRejectionThreshold(
-                        workloadGroup.getResourceLimits().get(resourceType),
-                        resourceType
-                    );
+                    final double configuredLimit = workloadGroup.getResourceLimits().get(resourceType);
+                    final double threshold = getNormalisedRejectionThreshold(configuredLimit, resourceType);
                     final double lastRecordedUsage = workloadGroupState.getResourceState().get(resourceType).getLastRecordedUsage();
                     if (threshold < lastRecordedUsage) {
                         reject = true;
                         breachedResource[0] = resourceType;
+                        breachedLimit[0] = configuredLimit;
                         breachedThreshold[0] = threshold;
                         breachedUsage[0] = lastRecordedUsage;
                         reason.append(resourceType)
@@ -376,6 +376,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
                         workloadGroupId,
                         workloadGroup.getResiliencyMode().toString(),
                         breachedResource[0] == null ? null : breachedResource[0].toString(),
+                        breachedLimit[0],
                         breachedThreshold[0],
                         breachedUsage[0]
                     );
