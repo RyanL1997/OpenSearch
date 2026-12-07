@@ -17,6 +17,7 @@ import org.opensearch.tasks.TaskManager;
 import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
 import org.opensearch.wlm.ResourceType;
 import org.opensearch.wlm.WlmMode;
+import org.opensearch.wlm.WorkloadGroupActionNotifier;
 import org.opensearch.wlm.WorkloadGroupLevelResourceUsageView;
 import org.opensearch.wlm.WorkloadGroupTask;
 import org.opensearch.wlm.WorkloadGroupsStateAccessor;
@@ -27,6 +28,7 @@ import org.opensearch.wlm.tracker.WorkloadGroupResourceUsageTrackerService;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +67,19 @@ public class WorkloadGroupTaskCancellationService {
     Map<String, WorkloadGroupLevelResourceUsageView> workloadGroupLevelResourceUsageViews;
     private final WorkloadGroupsStateAccessor workloadGroupStateAccessor;
     private final SetOnce<TaskManager> taskManager = new SetOnce<>();
+    private final SetOnce<WorkloadGroupActionNotifier> actionNotifier = new SetOnce<>();
+    // Per-task resource context captured where each task is selected (getAllCancellableTasks), read when the task is
+    // actually cancelled (cancelTasks) so the action notifier can report the resource the task was selected for. The two
+    // methods run back-to-back on the single workload-management monitoring thread, so a plain map is enough.
+    private Map<Long, CancelledTaskContext> cancelledTaskContexts = new HashMap<>();
+
+    /**
+     * The resource the cancelled task was selected for. A group can breach several resources, but a task is selected
+     * for one only, so this holds that single resource's numbers.
+     */
+    private record CancelledTaskContext(String resiliencyMode, String resourceType, double resourceLimit, double threshold,
+        double observedUsage) {
+    }
 
     public WorkloadGroupTaskCancellationService(
         WorkloadManagementSettings workloadManagementSettings,
@@ -76,6 +91,14 @@ public class WorkloadGroupTaskCancellationService {
         this.taskSelectionStrategy = taskSelectionStrategy;
         this.resourceUsageTrackerService = resourceUsageTrackerService;
         this.workloadGroupStateAccessor = workloadGroupStateAccessor;
+    }
+
+    /**
+     * Late-binds the node-local action notifier, which is created ahead of plugin components so that plugins
+     * can obtain it from the component registry. Can be set only once.
+     */
+    public void setActionNotifier(WorkloadGroupActionNotifier actionNotifier) {
+        this.actionNotifier.set(actionNotifier);
     }
 
     /** Late-binds the {@link TaskManager}, which is owned by the transport service built after this one. Can be set only once. */
@@ -177,6 +200,8 @@ public class WorkloadGroupTaskCancellationService {
      */
     List<TaskCancellation> getAllCancellableTasks(Collection<WorkloadGroup> workloadGroups) {
         List<TaskCancellation> taskCancellations = new ArrayList<>();
+        // Rebuilt each call; consumed by the cancelTasks that immediately follows on the same thread.
+        cancelledTaskContexts = new HashMap<>();
         for (WorkloadGroup workloadGroup : workloadGroups) {
             final List<TaskCancellation.Reason> reasons = new ArrayList<>();
             List<WorkloadGroupTask> selectedTasks = new ArrayList<>();
@@ -216,7 +241,19 @@ public class WorkloadGroupTaskCancellationService {
                         getResourceTypeOnCancelCallback(workloadGroup.get_id(), resourceType),
                         totalCancellationsCallback
                     );
-                    tasks.forEach(task -> taskCancellations.add(new TaskCancellation(task, reasons, onCancelCallbacks)));
+                    // The resource numbers for the one resource this task was selected for. Enforced threshold here uses the
+                    // node-level cancellation factor (getNormalisedThreshold), not the rejection factor.
+                    final CancelledTaskContext context = new CancelledTaskContext(
+                        workloadGroup.getResiliencyMode() == null ? null : workloadGroup.getResiliencyMode().toString(),
+                        resourceType.toString(),
+                        workloadGroup.getResourceLimits().get(resourceType),
+                        getNormalisedThreshold(workloadGroup, resourceType),
+                        getCurrentUsage(workloadGroup, resourceType)
+                    );
+                    tasks.forEach(task -> {
+                        taskCancellations.add(new TaskCancellation(task, reasons, onCancelCallbacks));
+                        cancelledTaskContexts.put(task.getId(), context);
+                    });
                 });
             }
         }
@@ -259,8 +296,25 @@ public class WorkloadGroupTaskCancellationService {
                 throw new IllegalStateException("TaskManager must be bound before cancelling tasks");
             }
             // Cancel descendants too, so a cancelled coordinator task doesn't leave its shard tasks running on other nodes.
+            final WorkloadGroupActionNotifier notifier = this.actionNotifier.get();
             cancellationConsumer = (taskCancellation -> {
                 cancellationLoggingConsumer.accept(taskCancellation);
+                if (notifier != null && taskCancellation.getTask() instanceof WorkloadGroupTask workloadGroupTask) {
+                    final CancelledTaskContext context = cancelledTaskContexts.get(workloadGroupTask.getId());
+                    if (context != null) {
+                        notifier.notifyCancelled(
+                            workloadGroupTask.getWorkloadGroupId(),
+                            context.resiliencyMode(),
+                            context.resourceType(),
+                            context.resourceLimit(),
+                            context.threshold(),
+                            context.observedUsage(),
+                            workloadGroupTask.getId()
+                        );
+                    } else {
+                        notifier.notifyCancelled(workloadGroupTask.getWorkloadGroupId(), null, null, 0d, 0d, 0d, workloadGroupTask.getId());
+                    }
+                }
                 taskCancellation.cancelTaskAndDescendants(taskManager);
             });
         }

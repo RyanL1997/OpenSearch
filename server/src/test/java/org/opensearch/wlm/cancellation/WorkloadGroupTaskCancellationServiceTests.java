@@ -37,6 +37,7 @@ import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
 import org.opensearch.wlm.ResourceType;
 import org.opensearch.wlm.WlmMode;
+import org.opensearch.wlm.WorkloadGroupActionNotifier;
 import org.opensearch.wlm.WorkloadGroupLevelResourceUsageView;
 import org.opensearch.wlm.WorkloadGroupTask;
 import org.opensearch.wlm.WorkloadGroupsStateAccessor;
@@ -289,6 +290,48 @@ public class WorkloadGroupTaskCancellationServiceTests extends OpenSearchTestCas
         taskCancellation.cancelTasks(() -> false, activeWorkloadGroups, deletedWorkloadGroups);
         assertTrue(cancellableTasksFrom.get(0).getTask().isCancelled());
         assertTrue(cancellableTasksFrom.get(1).getTask().isCancelled());
+    }
+
+    public void testCancelTasks_notifiesListenerWithTheSelectionResourceNumbers() {
+        ResourceType resourceType = ResourceType.CPU;
+        double cpuUsage = 0.011;
+        double limit = 0.01;
+
+        WorkloadGroup workloadGroup1 = new WorkloadGroup(
+            "testWorkloadGroup",
+            workloadGroupId1,
+            new MutableWorkloadGroupFragment(ResiliencyMode.ENFORCED, Map.of(resourceType, limit)),
+            1L
+        );
+
+        WorkloadGroupLevelResourceUsageView mockView = createResourceUsageViewMock();
+        // Only CPU breaches; memory is below any limit, so every cancellation reports CPU as the selection resource.
+        when(mockView.getResourceUsageData()).thenReturn(Map.of(ResourceType.CPU, cpuUsage, ResourceType.MEMORY, 0.0));
+        workloadGroupLevelViews.put(workloadGroupId1, mockView);
+        activeWorkloadGroups.add(workloadGroup1);
+        taskCancellation.workloadGroupLevelResourceUsageViews = workloadGroupLevelViews;
+
+        List<WorkloadGroupActionNotifier.Action> observed = new ArrayList<>();
+        WorkloadGroupActionNotifier notifier = new WorkloadGroupActionNotifier();
+        notifier.addListener(observed::add);
+        taskCancellation.setActionNotifier(notifier);
+
+        when(resourceUsageTrackerService.constructWorkloadGroupLevelUsageViews()).thenReturn(workloadGroupLevelViews);
+        when(workloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        taskCancellation.cancelTasks(() -> false, activeWorkloadGroups, deletedWorkloadGroups);
+
+        assertFalse("expected at least one cancellation notification", observed.isEmpty());
+        for (WorkloadGroupActionNotifier.Action action : observed) {
+            assertEquals(WorkloadGroupActionNotifier.Kind.CANCELLED, action.kind());
+            // The group id is read off the cancelled task (unchanged); the resource numbers below are what this change threads.
+            assertEquals(ResiliencyMode.ENFORCED.toString(), action.resiliencyMode());
+            assertEquals(ResourceType.CPU.toString(), action.resourceType());
+            assertEquals(limit, action.resourceLimit(), 0.0);
+            // Enforced threshold on a cancel uses the node-level CANCELLATION factor (0.9 in setup), not the rejection factor.
+            assertEquals(limit * 0.9, action.threshold(), 1e-9);
+            assertEquals(cpuUsage, action.observedUsage(), 1e-9);
+            assertTrue("a cancellation carries the cancelled task id", action.taskId() > 0);
+        }
     }
 
     public void testCancelTasks_cancelsTasksFromDeletedWorkloadGroups() {
